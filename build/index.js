@@ -4,6 +4,7 @@
  * Single-tool server providing access to COSMIC somatic mutation data
  * via the NLM Clinical Tables API and COSMIC Sanger file download API.
  */
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, } from '@modelcontextprotocol/sdk/types.js';
@@ -35,11 +36,16 @@ const nlm = axios.create({
         'User-Agent': 'COSMIC-MCP-Server/1.0.0',
     },
 });
+nlm.interceptors.response.use(response => {
+    const rows = response.data;
+    if (!Array.isArray(rows) || !Number.isInteger(rows[0]) || !Array.isArray(rows[1]) ||
+        !Array.isArray(rows[3]) || rows[1].length !== rows[3].length || !rows[3].every(Array.isArray)) {
+        throw new Error('Invalid COSMIC Clinical Tables response');
+    }
+    return response;
+});
 // COSMIC Sanger file download API - for bulk data file URLs
 const COSMIC_BASE = 'https://cancer.sanger.ac.uk/cosmic';
-const COSMIC_EMAIL = 'jsaezpo@uoc.edu';
-const COSMIC_PASSWORD = 'A48BVQY_c4!tvfX';
-const COSMIC_BASIC_TOKEN = Buffer.from(`${COSMIC_EMAIL}:${COSMIC_PASSWORD}`).toString('base64');
 // All available fields in the NLM COSMIC API
 const ALL_FIELDS = [
     'MutationID', 'GeneName', 'MutationCDS', 'MutationAA',
@@ -71,7 +77,7 @@ async function searchByGene(args) {
         params.q = `PrimarySite:${site}`;
     }
     const res = await nlm.get('', { params });
-    const [total, codes, , displayData] = res.data;
+    const [total, , , displayData] = res.data;
     const mutations = displayData.map((row) => ({
         mutation_id: row[0],
         gene: row[1],
@@ -111,17 +117,20 @@ async function getMutation(args) {
         return err('mutation_id is required (e.g., COSM476)');
     const params = {
         terms: mutationId,
-        maxList: '1',
+        maxList: '500',
         sf: 'MutationID',
         df: DEFAULT_DISPLAY_FIELDS,
         ef: 'AccessionNumber,GeneCDS_Length,HGNC_ID,MutationGenomePosition,MutationStrand,PubmedPMID',
     };
     const res = await nlm.get('', { params });
-    const [total, codes, extraFields, displayData] = res.data;
-    if (!displayData || displayData.length === 0) {
-        return err(`Mutation ${mutationId} not found`);
+    const [total, , extraFields, displayData] = res.data;
+    const index = displayData.findIndex((row) => String(row[0]).toUpperCase() === mutationId.toUpperCase());
+    if (index === -1) {
+        if (total > displayData.length)
+            return err('COSMIC search truncated before an exact match was found');
+        return err('Mutation ' + mutationId + ' not found');
     }
-    const row = displayData[0];
+    const row = displayData[index];
     const extra = extraFields;
     return txt({
         mutation_id: row[0],
@@ -131,12 +140,12 @@ async function getMutation(args) {
         primary_site: row[4],
         primary_histology: row[5],
         mutation_type: row[6],
-        accession: extra?.AccessionNumber?.[0] || null,
-        gene_cds_length: extra?.GeneCDS_Length?.[0] || null,
-        hgnc_id: extra?.HGNC_ID?.[0] || null,
-        genome_position: extra?.MutationGenomePosition?.[0] || null,
-        strand: extra?.MutationStrand?.[0] || null,
-        pubmed_id: extra?.PubmedPMID?.[0] || null,
+        accession: extra?.AccessionNumber?.[index] || null,
+        gene_cds_length: extra?.GeneCDS_Length?.[index] || null,
+        hgnc_id: extra?.HGNC_ID?.[index] || null,
+        genome_position: extra?.MutationGenomePosition?.[index] || null,
+        strand: extra?.MutationStrand?.[index] || null,
+        pubmed_id: extra?.PubmedPMID?.[index] || null,
     });
 }
 /**
@@ -165,7 +174,7 @@ async function searchBySite(args) {
         params.q = `GeneName:${gene}`;
     }
     const res = await nlm.get('', { params });
-    const [total, codes, , displayData] = res.data;
+    const [total, , , displayData] = res.data;
     const mutations = displayData.map((row) => ({
         mutation_id: row[0],
         gene: row[1],
@@ -215,7 +224,7 @@ async function searchByMutationAA(args) {
         params.q = `GeneName:${gene}`;
     }
     const res = await nlm.get('', { params });
-    const [total, codes, extraFields, displayData] = res.data;
+    const [total, , extraFields, displayData] = res.data;
     const extra = extraFields;
     const mutations = displayData.map((row, i) => ({
         mutation_id: row[0],
@@ -257,7 +266,7 @@ async function searchByMutationCDS(args) {
         params.q = `GeneName:${gene}`;
     }
     const res = await nlm.get('', { params });
-    const [total, codes, extraFields, displayData] = res.data;
+    const [total, , extraFields, displayData] = res.data;
     const extra = extraFields;
     const mutations = displayData.map((row, i) => ({
         mutation_id: row[0],
@@ -295,7 +304,7 @@ async function searchByPosition(args) {
         ef: 'MutationGenomePosition,PubmedPMID,AccessionNumber',
     };
     const res = await nlm.get('', { params });
-    const [total, codes, extraFields, displayData] = res.data;
+    const [total, , extraFields, displayData] = res.data;
     const extra = extraFields;
     const mutations = displayData.map((row, i) => ({
         mutation_id: row[0],
@@ -335,7 +344,7 @@ async function searchFreeText(args) {
         params.q = filter;
     }
     const res = await nlm.get('', { params });
-    const [total, codes, extraFields, displayData] = res.data;
+    const [total, , extraFields, displayData] = res.data;
     const extra = extraFields;
     const mutations = displayData.map((row, i) => ({
         mutation_id: row[0],
@@ -364,56 +373,22 @@ async function getFileDownloadUrl(args) {
     const filepath = args.filepath;
     if (!filepath)
         return err('filepath is required (e.g., GRCh38/cosmic/v100/CosmicMutantExportCensus.tsv.gz)');
-    try {
-        const res = await axios.get(`${COSMIC_BASE}/file_download/${filepath}`, {
-            headers: {
-                Authorization: `Basic ${COSMIC_BASIC_TOKEN}`,
-            },
-            timeout: 15000,
-            maxRedirects: 0,
-            validateStatus: (status) => status < 400 || status === 302,
-        });
-        // The API returns a JSON object with the download URL
-        if (res.data && res.data.url) {
-            return txt({
-                filepath,
-                download_url: res.data.url,
-                note: 'URL is valid for approximately 1 hour',
-            });
-        }
-        return txt({
-            filepath,
-            status: res.status,
-            note: 'COSMIC file download requires an active registered account. The response did not include a download URL. You may need to download files manually from https://cancer.sanger.ac.uk/cosmic/download',
-            available_files: [
-                'GRCh38/cosmic/v100/CosmicMutantExportCensus.tsv.gz - Cancer Gene Census mutations',
-                'GRCh38/cosmic/v100/CosmicCompleteTargetedScreensMutantExport.tsv.gz - Targeted screen mutations',
-                'GRCh38/cosmic/v100/CosmicGenomeScreensMutantExport.tsv.gz - Genome screen mutations',
-                'GRCh38/cosmic/v100/cancer_gene_census.csv - Cancer Gene Census list',
-                'GRCh38/cosmic/v100/CosmicResistanceMutations.tsv.gz - Drug resistance mutations',
-                'GRCh38/cosmic/v100/CosmicFusionExport.tsv.gz - Gene fusions',
-                'GRCh38/cosmic/v100/CosmicBreakpointsExport.tsv.gz - Genomic breakpoints',
-                'GRCh38/cosmic/v100/CosmicSample.tsv.gz - Sample information',
-            ],
-        });
+    const { COSMIC_EMAIL, COSMIC_PASSWORD } = process.env;
+    if (!COSMIC_EMAIL || !COSMIC_PASSWORD)
+        return err('COSMIC download credentials are not configured');
+    if (!/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(filepath) ||
+        filepath.split('/').some(part => part === '.' || part === '..')) {
+        return err('Invalid COSMIC file path');
     }
-    catch (e) {
-        const axErr = e;
-        if (axErr.response?.status === 302) {
-            return txt({
-                filepath,
-                note: 'COSMIC requires session-based authentication for file downloads. Use the COSMIC website at https://cancer.sanger.ac.uk/cosmic/download to download files manually.',
-                available_files: [
-                    'GRCh38/cosmic/v100/CosmicMutantExportCensus.tsv.gz',
-                    'GRCh38/cosmic/v100/cancer_gene_census.csv',
-                    'GRCh38/cosmic/v100/CosmicResistanceMutations.tsv.gz',
-                    'GRCh38/cosmic/v100/CosmicFusionExport.tsv.gz',
-                    'GRCh38/cosmic/v100/CosmicSample.tsv.gz',
-                ],
-            });
-        }
-        throw e;
+    const res = await axios.get(COSMIC_BASE + '/file_download/' + filepath, {
+        auth: { username: COSMIC_EMAIL, password: COSMIC_PASSWORD },
+        timeout: 15000,
+        maxRedirects: 0,
+    });
+    if (typeof res.data?.url !== 'string' || !res.data.url.startsWith('https://')) {
+        return err('COSMIC did not return a download URL');
     }
+    return txt({ filepath, download_url: res.data.url });
 }
 /**
  * Get gene mutation profile: summarizes all known mutations for a gene
@@ -429,11 +404,9 @@ async function getGeneMutationProfile(args) {
         maxList: '500',
         sf: 'GeneName',
         df: 'MutationID,GeneName,MutationCDS,MutationAA,PrimarySite,PrimaryHistology,MutationDescription',
-        ef: 'MutationGenomePosition',
     };
     const res = await nlm.get('', { params });
-    const [total, codes, extraFields, displayData] = res.data;
-    const extra = extraFields;
+    const [total, , , displayData] = res.data;
     // Build summaries
     const typeCounts = {};
     const siteCounts = {};
@@ -523,7 +496,7 @@ const METHODS = [
     'list_fields',
 ];
 const server = new Server({ name: 'cosmic-server', version: '1.0.0' }, { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
+const catalog = {
     tools: [
         {
             name: 'cosmic_data',
@@ -548,56 +521,62 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                         ].join('\n'),
                     },
                     gene: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Gene symbol (e.g., BRAF, TP53, KRAS, EGFR). Used by search_by_gene, get_gene_mutation_profile, and as optional filter for search_by_site, search_by_mutation_aa, search_by_mutation_cds.',
                     },
                     mutation_id: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'COSMIC mutation ID (e.g., COSM476). For get_mutation.',
                     },
                     mutation: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Mutation change string. For search_by_mutation_aa: amino acid change (e.g., V600E). For search_by_mutation_cds: CDS change (e.g., c.1799T>A).',
                     },
                     site: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Primary tissue site (e.g., lung, breast, skin, large_intestine). For search_by_gene and search_by_site.',
                     },
                     histology: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Histological classification (e.g., carcinoma, malignant_melanoma). For search_by_site.',
                     },
                     position: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Genomic position (e.g., 7:140453136-140453136). For search_by_position.',
                     },
                     query: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Free-text search query. For search_free_text.',
                     },
                     filter: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'Elasticsearch query string for additional filtering (e.g., "GeneName:BRAF AND PrimarySite:lung"). For search_free_text.',
                     },
                     filepath: {
-                        type: 'string',
+                        type: 'string', pattern: '\\S',
                         description: 'COSMIC file path for download (e.g., GRCh38/cosmic/v100/cancer_gene_census.csv). For get_file_download_url.',
                     },
                     limit: {
-                        type: 'integer',
+                        type: 'integer', minimum: 1, maximum: 500,
                         description: 'Maximum number of results to return (default: 50, max: 500).',
                     },
                 },
                 required: ['method'],
+                additionalProperties: false,
             },
         },
     ],
-}));
+};
+const validate = new AjvJsonSchemaValidator().getValidator(catalog.tools[0].inputSchema);
+server.setRequestHandler(ListToolsRequestSchema, async () => catalog);
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (request.params.name !== 'cosmic_data') {
         return err(`Unknown tool: ${request.params.name}`);
     }
     const args = (request.params.arguments ?? {});
+    const check = validate(args);
+    if (!check.valid)
+        return err(check.errorMessage);
     const method = args.method;
     try {
         switch (method) {
