@@ -36,3 +36,7 @@ test('uses the exact match for both display and additional fields', async () => 
   const row = await call('get_mutation', { mutation_id: 'COSM476' });
   assert.equal(row.accession, 'match');
 });
+
+test('rejects an incomplete first page', async () => {
+  await assert.rejects(call('search_by_gene', { gene: 'INCOMPLETE' }), /Invalid COSMIC/i);
+});

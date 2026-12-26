@@ -51,7 +51,7 @@ const nlm: AxiosInstance = axios.create({
 nlm.interceptors.response.use(response => {
   const rows = response.data;
   if (!Array.isArray(rows) || !Number.isInteger(rows[0]) || !Array.isArray(rows[1]) ||
-      !Array.isArray(rows[3]) || rows[1].length !== rows[3].length || !rows[3].every(Array.isArray)) {
+      !Array.isArray(rows[3]) || (rows[0] > 0 && !rows[1].length) || rows[1].length !== rows[3].length || !rows[3].every(Array.isArray)) {
     throw new Error('Invalid COSMIC Clinical Tables response');
   }
   return response;
@@ -122,6 +122,7 @@ async function searchByGene(args: Record<string, unknown>) {
     total_mutations_found: total,
     showing: mutations.length,
     site_filter: site || 'none',
+    summary_scope: 'Returned records only',
     mutation_type_summary: Object.entries(typeCounts)
       .map(([type, count]) => ({ type, count }))
       .sort((a, b) => b.count - a.count),
